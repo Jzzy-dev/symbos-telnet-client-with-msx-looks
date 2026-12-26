@@ -1,16 +1,23 @@
 /*
- * SymTerm - ANSI/BBS telnet client for SymbOS (MSX2 512x212, 16 colours)
+ * SymTerm - ANSI/BBS telnet client for SymbOS (MSX2 512x212, 16 colours;
+ *           also runs on screens with 2 or 4 colours)
  *
  * 80x25 text terminal, 6x8 CP437 font, full 16-colour ANSI, drawn into a
  * 480x200 pixel 4bpp bitmap that lives in banked memory (one 1944-byte
  * canvas per text row, two C_IMAGE_EXT controls per row).  Scrolling is done
  * by rotating which canvas each row's controls point at, so no pixels move.
  *
+ * On a screen with 2 or 4 colours the canvases have 4 pixels per byte (984
+ * bytes per row) in the encoding of the system.  16-colour canvases can't be
+ * used there: CPC, PCW, Enterprise and NC convert them to 4 colours in place
+ * when they are displayed the first time, so later updates would be garbage.
+ *
  * Build:  cc symterm.c render.s -lnet -o symterm.exe -N "SymTerm"
  * Usage:  symterm [host[:port]] [port] [-r] [-u] [-p] [-lNN]
  *           -r  raw TCP (no telnet negotiation)
  *           -u  start in UTF-8 mode
- *           -p  use exact ANSI palette (reprograms the palette while focused)
+ *           -p  use exact ANSI palette (reprograms the palette while focused,
+ *               16-colour screens only)
  *           -lNN number of rows (10-25, default 25)
  *
  * Hotkeys while online:  Alt+X disconnect   Alt+U toggle UTF-8/CP437
@@ -36,19 +43,24 @@
 #define CW       6                       /* cell width in pixels  */
 #define CH       8                       /* cell height in pixels */
 #define BYTEW    (COLS * CW / 2)         /* 240 bytes per pixel line */
-#define ROWBYTES (BYTEW * CH)            /* 1920 bytes of pixels per text row */
-#define CANVAS   (ROWBYTES + 24)         /* plus extended graphics headers */
+#define BYTEW4   (COLS * CW / 4)         /* 120 with 2 or 4 colours  */
+#define HEADERS  24                      /* extended graphics headers */
 #define LEFTW    252                     /* C_IMAGE_EXT max block width */
 
 unsigned char rows = MAXROWS;
+unsigned char lowcol = 0;                /* 2 or 4 colours, 0 = 16 colours */
+unsigned char bytew = BYTEW;             /* bytes per pixel line of a canvas */
+unsigned short rowbytes = BYTEW * CH;    /* 1920 or 960 bytes per text row */
 
 /* ------------------------------------------------------------------ */
 /* Assembly renderer interface                                         */
 
 extern void tr_render(char* dst, char* text, char* attr, unsigned char n);
+extern void tr_pack(char* src, char* dst, unsigned char n);
 char* tr_font3;
 char* tr_ctab;
 unsigned char tr_curpage;
+unsigned char tr_msxenc = 0;        /* 4-colour encoding: 0 = CPC, 1 = MSX */
 
 unsigned char font3[256 * 24];      /* expanded font, see render.s */
 unsigned char ctab[1024];
@@ -114,6 +126,10 @@ unsigned char pal_true[16] = { 1, 3, 9, 2, 5, 14, 0, 13, 7, 15, 10, 12, 6, 11, 4
 unsigned short ansi_rgb[16] = {
     0x000, 0xA00, 0x0A0, 0xA50, 0x00A, 0xA0A, 0x0AA, 0xAAA,
     0x555, 0xF55, 0x5F5, 0xFF5, 0x55F, 0xF5F, 0x5FF, 0xFFF };
+/* ANSI colour -> pen on 4 colours (0 = white, 1 = black, 2 = orange, 3 = red)
+   and on 2 colours, see also build_ctab() */
+unsigned char pal_4[16] = { 1, 3, 2, 2, 3, 3, 2, 0, 3, 2, 2, 2, 2, 2, 2, 0 };
+unsigned char pal_2[16] = { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 unsigned short saved_rgb[16];
 unsigned char truepal = 0;
 unsigned char pal_applied = 0;
@@ -150,6 +166,14 @@ void update_title(void);
 /* ================================================================== */
 /* Colour table                                                        */
 
+/* two pixels as left half of a byte with 4 pixels, tr_pack() shifts the right
+   half into place */
+unsigned char pair4(unsigned char l, unsigned char r) {
+    if (tr_msxenc)
+        return (l << 6) | (r << 4);
+    return ((l & 1) << 7) | ((r & 1) << 6) | ((l & 2) << 2) | ((r & 2) << 1);
+}
+
 void build_ctab(void) {
     unsigned short a;
     unsigned char f, b;
@@ -157,6 +181,16 @@ void build_ctab(void) {
     for (a = 0; a < 256; ++a) {
         f = pal[a & 15];
         b = pal[a >> 4];
+        if (lowcol) {
+            /* different colours can get the same pen, keep the text readable */
+            if (f == b && (a & 15) != (a >> 4))
+                f = (b & 1) ? 0 : 1;
+            *p++ = pair4(b, b);
+            *p++ = pair4(b, f);
+            *p++ = pair4(f, b);
+            *p++ = pair4(f, f);
+            continue;
+        }
         *p++ = (b << 4) | b;
         *p++ = (b << 4) | f;
         *p++ = (f << 4) | b;
@@ -185,7 +219,7 @@ void palette_restore(void) {
 void mark_all(void);
 
 void set_truepal(unsigned char on) {
-    if (on == truepal) return;
+    if (on == truepal || lowcol) return;
     if (!on) palette_restore();
     truepal = on;
     pal = on ? pal_true : pal_near;
@@ -200,26 +234,28 @@ void set_truepal(unsigned char on) {
 void canvas_header(unsigned char r) {
     /* Build the two 10-byte extended-graphics headers + trailer for one row,
        using addresses in the canvas's own bank, then copy it there. */
-    unsigned char h[24];
+    unsigned char h[HEADERS];
     char* base = raddr[r];
-    unsigned short data = (unsigned short)base + 24;
-    unsigned short enc = (unsigned short)base + 23;
-    memset(h, 0, 24);
+    unsigned short data = (unsigned short)base + HEADERS;
+    unsigned short enc = (unsigned short)base + HEADERS - 1;
+    memset(h, 0, HEADERS);
     /* left block */
-    h[0] = BYTEW; h[1] = LEFTW; h[2] = CH;
+    h[0] = bytew; h[1] = LEFTW; h[2] = CH;
     h[3] = data & 255; h[4] = data >> 8;
     h[5] = enc & 255;  h[6] = enc >> 8;
-    h[7] = ROWBYTES & 255; h[8] = ROWBYTES >> 8;
+    h[7] = rowbytes & 255; h[8] = rowbytes >> 8;
     /* right block */
-    data += LEFTW / 2;
-    h[10] = BYTEW; h[11] = COLS * CW - LEFTW; h[12] = CH;
+    data += lowcol ? LEFTW / 4 : LEFTW / 2;
+    h[10] = bytew; h[11] = COLS * CW - LEFTW; h[12] = CH;
     h[13] = data & 255; h[14] = data >> 8;
     h[15] = enc & 255;  h[16] = enc >> 8;
-    h[17] = ROWBYTES & 255; h[18] = ROWBYTES >> 8;
+    h[17] = rowbytes & 255; h[18] = rowbytes >> 8;
     h[20] = (COLS * CW - 1) & 255; h[21] = (COLS * CW - 1) >> 8;
     h[22] = CH - 1;
-    h[23] = 5;          /* encoding: 16 colours */
-    Bank_Copy(rbank[r], base, _symbank, (char*)h, 24);
+    /* encoding: 5 = 16 colours, 0/1 = 4 colours CPC/MSX.  With the encoding of
+       the system the canvas is displayed as it is and never converted. */
+    h[23] = lowcol ? tr_msxenc : 5;
+    Bank_Copy(rbank[r], base, _symbank, (char*)h, HEADERS);
 }
 
 void ctrl_point(unsigned char r) {
@@ -235,14 +271,14 @@ void ctrl_point(unsigned char r) {
 void release_canvases(void) {
     while (nbuf) {
         --nbuf;
-        Mem_Release(rbank[nbuf], raddr[nbuf], CANVAS);
+        Mem_Release(rbank[nbuf], raddr[nbuf], rowbytes + HEADERS);
     }
 }
 
 unsigned char alloc_canvases(void) {
     unsigned char r;
     for (r = 0; r < rows; ++r) {
-        if (Mem_Reserve(0, 1, CANVAS, &rbank[r], &raddr[r]))
+        if (Mem_Reserve(0, 1, rowbytes + HEADERS, &rbank[r], &raddr[r]))
             return 1;
         ++nbuf;
         canvas_header(r);
@@ -329,6 +365,7 @@ void render_row(unsigned char r) {
     char* src;
     char* dst;
 
+    if (lowcol) { c0 &= 0xFE; c1 |= 1; }    /* 2 cells = 3 whole bytes */
     n = c1 - c0 + 1;
     off = (unsigned short)r * COLS + c0;
     tr_render(scratch + c0 * 3, (char*)tchar + off, (char*)tattr + off, n);
@@ -345,11 +382,18 @@ void render_row(unsigned char r) {
 
     /* copy the changed span of each pixel line into the row's canvas */
     b = rowmap[r];
-    dst = raddr[b] + 24 + c0 * 3;
     src = scratch + c0 * 3;
+    n *= 3;
+    if (lowcol) {
+        n >>= 1;
+        dst = scratch + (c0 >> 1) * 3;
+        tr_pack(src, dst, n);
+        src = dst;
+    }
+    dst = raddr[b] + HEADERS + (src - scratch);
     for (l = 0; l < CH; ++l) {
-        Bank_Copy(rbank[b], dst, _symbank, src, n * 3);
-        dst += BYTEW;
+        Bank_Copy(rbank[b], dst, _symbank, src, n);
+        dst += bytew;
         src += SSTRIDE;
     }
 }
@@ -1035,7 +1079,14 @@ void banner(void) {
     {
         char b[4]; itoa(rows, b, 10); term_puts(b);
     }
-    term_puts(" text, 512x212 16-colour, CP437 font   \033[1;36m\xBA\r\n\xC8");
+    if (lowcol) {
+        term_puts(" text, 480x200 ");
+        term_write('0' + lowcol);
+        term_puts("-colour, CP437 font    ");
+    } else {
+        term_puts(" text, 512x212 16-colour, CP437 font   ");
+    }
+    term_puts("\033[1;36m\xBA\r\n\xC8");
     for (i = 0; i < 46; ++i) term_write(0xCD);
     term_puts("\xBC\r\n\r\n ");
     for (i = 0; i < 16; ++i) {
@@ -1044,8 +1095,10 @@ void banner(void) {
         term_write(0xDB); term_write(0xDB);
     }
     term_puts("\033[0m  \xB0\xB1\xB2\xDB\xDF\xDC\xDD\xDE\r\n\r\n");
-    term_puts("\033[0;37m Keys: \033[1;37mAlt+X\033[0;37m hang up  \033[1;37mAlt+U\033[0;37m UTF-8/CP437  "
-              "\033[1;37mAlt+P\033[0;37m exact palette  \033[1;37mAlt+E\033[0;37m echo\r\n\r\n");
+    term_puts("\033[0;37m Keys: \033[1;37mAlt+X\033[0;37m hang up  \033[1;37mAlt+U\033[0;37m UTF-8/CP437  ");
+    if (!lowcol)
+        term_puts("\033[1;37mAlt+P\033[0;37m exact palette  ");
+    term_puts("\033[1;37mAlt+E\033[0;37m echo\r\n\r\n");
 }
 
 void prompt(void) {
@@ -1290,10 +1343,15 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (Screen_Colors() != 16) {
-        MsgBox("SymTerm needs a 16-colour screen mode", "(MSX2: 512x212, 16 colours).", "",
-               COLOR_BLACK, BUTTON_OK, 0, 0, 0);
-        exit(0);
+    i = Screen_Colors();
+    if (i == 2 || i == 4) {
+        lowcol = i;
+        bytew = BYTEW4;
+        rowbytes = BYTEW4 * CH;
+        truepal = 0;
+        /* machine type (see Sys_Type() of SCC), bit 7 = MSX colour encoding */
+        Sys_GetConfig(txbuf, 82, 1);
+        tr_msxenc = (txbuf[0] & 0x80) ? 1 : 0;
     }
 
     if (Net_Init()) {
@@ -1308,11 +1366,12 @@ int main(int argc, char* argv[]) {
     tr_curpage = (unsigned short)ALIGNPAGE(curbuf) >> 8;
     scratch = ALIGNPAGE(scratchraw);
     pal = truepal ? pal_true : pal_near;
+    if (lowcol) pal = (lowcol == 2) ? pal_2 : pal_4;
     build_ctab();
 
     if (alloc_canvases()) {
         release_canvases();
-        MsgBox("SymTerm: not enough memory", "(needs about 48KB free).", "",
+        MsgBox("SymTerm: not enough memory", lowcol ? "(needs about 24KB free)." : "(needs about 48KB free).", "",
                COLOR_BLACK, BUTTON_OK, 0, 0, 0);
         exit(0);
     }

@@ -104,6 +104,7 @@ void Win_Redraw_Title(unsigned char id) { (void)id; }
 void Win_ContentY(unsigned char id, unsigned short y) { (void)id; form.yscroll = y; }
 unsigned short Win_Height(Window* w) { (void)w; return 200; }
 unsigned char Screen_Colors(void) { return 16; }
+void Sys_GetConfig(char* d, unsigned short o, unsigned char l) { (void)o; memset(d, 0, l); }
 unsigned short Screen_Width(void) { return 512; }
 unsigned short Screen_Height(void) { return 212; }
 unsigned short Color_Get(char c) { (void)c; return 0; }
@@ -147,6 +148,14 @@ void tr_render(char* dst, char* text, char* attr, unsigned char n) {
             d[2] = ctab[at * 4 + (v & 3)];
         }
     }
+}
+
+/* ---- tr_pack reference (only used with 2 or 4 colours) ------------- */
+void tr_pack(char* src, char* dst, unsigned char n) {
+    int l, i, s = tr_msxenc ? 4 : 2;
+    for (l = 0; l < 8; ++l)
+        for (i = 0; i < n; ++i)
+            dst[l * 256 + i] = src[l * 256 + i * 2] | ((uint8_t)src[l * 256 + i * 2 + 1] >> s);
 }
 
 /* ---- events & output ---------------------------------------------- */

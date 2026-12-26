@@ -18,7 +18,8 @@ so BBS menus, ANSI art and box-drawing UIs look the way they do on a native
 ## Running
 
 Copy `symterm.exe` to your SymbOS disk. A network daemon must be running.
-SymbOS must be in a 16-colour screen mode (MSX2/2+/turbo R: 512×212×16).
+A 16-colour screen mode is recommended (MSX2/2+/turbo R: 512×212×16), but SymTerm also
+runs with 4 or 2 colours, for example on an Amstrad CPC or in MSX SCREEN 6.
 
 ```
 symterm                      opens the window and asks for Host[:port]
@@ -31,7 +32,7 @@ symterm host:2323 -u -p
 | ------ | ------- |
 | `-r`   | raw TCP, no telnet negotiation |
 | `-u`   | start in UTF-8 mode (default is CP437, the BBS standard) |
-| `-p`   | exact ANSI palette (see below) |
+| `-p`   | exact ANSI palette (16-colour screens only, see below) |
 | `-lNN` | number of text rows, 10–25 (default 25; reported to the BBS via NAWS) |
 
 ### Keys
@@ -51,6 +52,13 @@ default those ANSI colours share an entry with their bright versions. With
 **Alt+P** (or `-p`) SymTerm reprograms the 16 hardware palette entries to the
 real ANSI/VGA colours while its window has focus, and restores your desktop
 palette when it loses focus or exits.
+
+### Screens with 2 or 4 colours
+
+The 16 ANSI colours are reduced to white, orange, red and black, or to black and white.
+Text whose colour would become the same as its background is drawn in black or white
+instead, so it stays readable. Alt+P and `-p` have no effect there. If the screen is
+narrower than 80 columns, use the horizontal scroll bar of the window.
 
 ### Screen height
 
@@ -78,6 +86,10 @@ whole screen to fit.
 * Text and attributes are kept in an 80×25 buffer. Changed cells are rendered by a Z80
   routine (`render.s`) into a page-aligned scratch row, then copied into the row's canvas
   with `Bank_Copy`, and only the changed rectangle is redrawn.
+* With 2 or 4 colours each canvas has only 984 bytes (≈24 KB in total): `tr_pack` packs the
+  rendered row to 4 pixels per byte in the encoding of the system (CPC or MSX), so SymbOS
+  shows it without converting it. 16-colour canvases can't be used there, because CPC, PCW,
+  Enterprise and NC convert them in place when they are displayed the first time.
 * **Scrolling doesn't move pixels**: the controls are re-pointed at the canvases in rotated
   order, and only the new bottom row is drawn. Scrolls are batched per network chunk.
 * The renderer uses an expanded font (24 bytes per glyph, "snake" line order) and a
