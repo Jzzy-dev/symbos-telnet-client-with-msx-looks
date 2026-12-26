@@ -81,6 +81,7 @@ void Win_Redraw_Title(unsigned char id);
 void Win_ContentY(unsigned char id, unsigned short y);
 unsigned short Win_Height(Window* w);
 unsigned char Screen_Colors(void);
+void Sys_GetConfig(char* dest, unsigned short offset, unsigned char len);
 unsigned short Screen_Width(void);
 unsigned short Screen_Height(void);
 unsigned short Color_Get(char c);

@@ -233,6 +233,76 @@ tr_samecol:
 	pop bc
 	ret
 
+; void tr_pack(char* src, char* dst, unsigned char n)
+;
+; Packs a rendered part of the scratch row buffer for screens with 2 or 4
+; colours: 2 bytes with 2 pixels each -> 1 byte with 4 pixels.  n = bytes per
+; pixel line after packing.  src and dst are in the first line of the scratch
+; buffer, dst <= src.  The colour table (see build_ctab) already contains the
+; pixels at the position of the left pair, the right pair is only shifted.
+;
+;   _tr_msxenc   - 0 = CPC encoding (pair in bits 7,6 and 3,2, shift by 2)
+;                  1 = MSX encoding (pair in bits 7-4, shift by 4)
+
+.export _tr_pack
+_tr_pack:
+	push bc
+	ld a,(_tr_msxenc)
+	or a
+	ld hl,#0x0000        ; nop, nop
+	jr z,tr_pkenc
+	ld hl,#0x0F0F        ; rrca, rrca
+tr_pkenc:
+	ld (tr_pkshift),hl
+	ld hl,#4
+	add hl,sp            ; (hl)=src, +2=dst, +4=n
+	ld c,(hl)
+	inc hl
+	ld b,(hl)
+	inc hl
+	ld e,(hl)
+	inc hl
+	ld d,(hl)
+	inc hl
+	ld a,(hl)
+	ld (tr_pkbytes),a
+	ld h,b
+	ld l,c               ; HL = src, DE = dst
+	ld a,#8
+	ld (tr_count),a
+tr_pkline:
+	push hl
+	push de
+	ld a,(tr_pkbytes)
+	ld c,a
+tr_pkbyte:
+	ld b,(hl)            ; left pair
+	inc l
+	ld a,(hl)            ; right pair
+	inc l
+	rrca
+	rrca
+tr_pkshift:
+	nop
+	nop
+	or b
+	ld (de),a
+	inc e
+	dec c
+	jr nz,tr_pkbyte
+	pop de
+	pop hl
+	inc d
+	inc h
+	ld a,(tr_count)
+	dec a
+	ld (tr_count),a
+	jr nz,tr_pkline
+	pop bc
+	ret
+
+tr_pkbytes:
+	.ds 1
 tr_lastattr:
 	.ds 1
 tr_count:
